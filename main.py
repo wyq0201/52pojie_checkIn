@@ -307,14 +307,29 @@ def check_in_account(account_index: int, cookie_str: str) -> Dict[str, str]:
                 else:
                     return {"index": str(account_index), "user": username, "status": "失败", "msg": "任务申请接口 WAF 穿透失败", "cb": "未知", "credit": "未知", "group": "未知"}
             elif apply_resp.status_code == 403 or "403 Forbidden" in apply_resp.text:
-                logger.warning(f"[{account_index}] 任务申请接口遭遇 403 阻断，尝试重新从首页握手刷新 WAF 通行证...")
+                logger.warning(f"[{account_index}] 任务申请接口遭遇 403 阻断，重新握手确认是 WAF 还是站点关闭...")
                 session.close()
                 time.sleep(random.uniform(3.5, 5.5))
                 home_refresh = safe_request(session, "GET", URL_HOME, headers=home_headers)
                 if waf_solver.is_waf_page(home_refresh.text):
+                    # 首页也挂盾 = 真 WAF，穿透后再打一次
+                    logger.warning(f"[{account_index}] 首页同样触发 WAF 盾，穿透后重试任务接口...")
                     waf_solver.bypass_waf(session, URL_HOME, home_refresh.text)
                     time.sleep(2.0)
-                apply_resp = safe_request(session, "GET", URL_APPLY, headers=apply_headers)
+                    apply_resp = safe_request(session, "GET", URL_APPLY, headers=apply_headers)
+                elif home_refresh.status_code == 200 and "403 Forbidden" not in home_refresh.text:
+                    # 首页正常、只有 task 接口 403 —— 这是站点把签到任务关了
+                    # （论坛维护 / 暂停签到 / 关站期间），不是频控，重试毫无意义。
+                    # 直接判「未开放」，不计失败、不刷告警。
+                    logger.warning(f"[{account_index}] 首页正常（HTTP 200）但签到任务接口 403 —— "
+                                   f"站点当前未开放签到任务，本次跳过，不重试。")
+                    return {"index": str(account_index), "user": username, "status": "未开放",
+                            "msg": "站点未开放签到任务（首页正常、task 接口 403）",
+                            "cb": "未知", "credit": "未知", "group": "未知"}
+                else:
+                    # 首页也 403，按真频控处理
+                    logger.warning(f"[{account_index}] 首页同样 403，按频控处理，重试任务接口...")
+                    apply_resp = safe_request(session, "GET", URL_APPLY, headers=apply_headers)
 
             # 申请与领奖之间留出从容缓冲间隔（3.0 ~ 5.5 秒）
             draw_wait = random.uniform(3.0, 5.5)
@@ -338,9 +353,18 @@ def check_in_account(account_index: int, cookie_str: str) -> Dict[str, str]:
                 else:
                     return {"index": str(account_index), "user": username, "status": "失败", "msg": "领奖接口 WAF 穿透失败", "cb": "未知", "credit": "未知", "group": "未知"}
             elif draw_resp.status_code == 403 or "403 Forbidden" in draw_resp.text:
-                logger.warning(f"[{account_index}] 领奖接口遭遇 403 阻断，尝试冷却重试...")
+                logger.warning(f"[{account_index}] 领奖接口遭遇 403 阻断，确认是 WAF 还是站点关闭...")
                 session.close()
                 time.sleep(random.uniform(4.0, 6.0))
+                home_refresh = safe_request(session, "GET", URL_HOME, headers=home_headers)
+                if (not waf_solver.is_waf_page(home_refresh.text)
+                        and home_refresh.status_code == 200
+                        and "403 Forbidden" not in home_refresh.text):
+                    logger.warning(f"[{account_index}] 首页正常但领奖接口 403 —— 站点当前未开放签到，"
+                                   f"本次跳过，不重试。")
+                    return {"index": str(account_index), "user": username, "status": "未开放",
+                            "msg": "站点未开放领奖接口（首页正常、draw 接口 403）",
+                            "cb": "未知", "credit": "未知", "group": "未知"}
                 draw_resp = safe_request(session, "GET", URL_DRAW, headers=draw_headers)
 
             # 网宿第二种挑战（混淆 JS 页）纯 Python 无法求解，只能退避后重新握手再打
@@ -441,6 +465,10 @@ def build_report_text(results_list: List[Dict[str, str]], time_str: str, mask: b
                 status_text = "已签到 ✅"
             else:
                 status_text = "签到成功 ✅"
+        elif r["status"] == "未开放":
+            # 站点把签到任务关了（论坛维护 / 暂停签到 / 关站期间），
+            # 这不是账号或脚本的问题，不按失败报。
+            status_text = f"站点未开放签到 ⏸ ({r['msg']})"
         else:
             status_text = f"签到失败 ❌ ({r['msg']})"
 
@@ -519,7 +547,8 @@ def main():
     logger.info("所有签到流程处理完毕。")
 
     # 若有任何账号未签到成功，退出码返回 1，以便 GitHub Actions 清晰展示失败状态
-    has_failed = any(r["status"] != "成功" for r in results)
+    # 「未开放」不算失败：站点主动关闭签到任务期间，脚本重试也没用，不该刷红。
+    has_failed = any(r["status"] not in ("成功", "未开放") for r in results)
     if has_failed:
         logger.error("检测到存在签到失败的账号，退出码设为 1。")
         sys.exit(1)
